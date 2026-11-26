@@ -1,50 +1,44 @@
 import { NextRequest, NextResponse } from "next/server";
 import { DataAPIClient } from "@datastax/astra-db-ts";
 import { OpenAI } from "openai";
+import type { ChatCompletionChunk } from "openai/resources/chat/completions";
+import { Client } from "langsmith";
+import { traceable } from "langsmith/traceable";
+import { wrapOpenAI } from "langsmith/wrappers";
 
-export async function POST(req: NextRequest) {
+/**
+ * LangSmith tracing. On only when LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set; without
+ * them traceable() and wrapOpenAI() just call through. Each question is one "shasn-chat" trace:
+ * the question embedding, the rulebook chunks retrieved from Astra, and the streamed GPT-4 answer.
+ */
+const langsmith = new Client();
+
+/** Longest the end of a response waits for the trace to upload. */
+const TRACE_FLUSH_TIMEOUT_MS = 2000;
+
+/**
+ * Sends the queued trace runs. Called before the response ends, because a serverless function
+ * can be frozen as soon as it does. Capped, so a slow LangSmith never holds up an answer.
+ */
+async function flushTraces() {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
-    });
+    await Promise.race([
+      langsmith.awaitPendingTraceBatches(),
+      new Promise((resolve) => (timer = setTimeout(resolve, TRACE_FLUSH_TIMEOUT_MS))),
+    ]);
+  } catch (error) {
+    console.error("Error sending LangSmith traces:: ", error);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-    const client = new DataAPIClient(process.env.ASTRA_DB_APPLICATION_TOKEN);
+type ChatMessage = { role: "user" | "assistant"; content: string };
 
-    const db = client.db(process.env.ASTRA_DB_API_ENDPOINT || "", {
-      namespace: process.env.ASTRA_DB_NAMESPACE,
-    });
-    const { messages } = await req.json();
-    const latestMessage = messages[messages.length - 1]?.content;
-
-    let docContent = "";
-
-    const embedding = await openai.embeddings.create({
-      model: "text-embedding-3-small",
-      input: latestMessage,
-      encoding_format: "float",
-    });
-
-    try {
-      const collection = await db.collection("shasnai");
-  
-      const queryVector = embedding.data[0].embedding;
-      const cursor = collection.find({}, {
-        sort:{
-          $vector: queryVector,
-        },
-        limit: 10,
-      });
-      const results = await cursor.toArray();
-      const contentMap = results?.map((result) => result.text);
-      docContent = JSON.stringify(contentMap);
-    } catch (error) {
-      console.log("Error in Query:: ", error);
-      docContent = "";
-    }
-
-    const template = {
-      role: "system",
-      content: `You are an expert on the board game SHASN, with complete mastery of all rules, mechanics, and strategic approaches to gameplay. You possess deep knowledge of:
+const systemPrompt = (docContent: string, latestMessage: string) => ({
+  role: "system" as const,
+  content: `You are an expert on the board game SHASN, with complete mastery of all rules, mechanics, and strategic approaches to gameplay. You possess deep knowledge of:
 
       1. All game components and setup procedures for 2-5 players
       2. Complete understanding of turn structure and gameplay flow
@@ -73,13 +67,112 @@ export async function POST(req: NextRequest) {
       ------------------------
 
 `,
-    };
+});
 
-    const response = await openai.chat.completions.create({
-      model: "gpt-4",
-      messages: [template, ...messages],
-      stream: true,
+export async function POST(req: NextRequest) {
+  try {
+    const openai = wrapOpenAI(
+      new OpenAI({
+        apiKey: process.env.OPENAI_API_KEY,
+      }),
+      { client: langsmith }
+    );
+
+    const client = new DataAPIClient(process.env.ASTRA_DB_APPLICATION_TOKEN);
+
+    const db = client.db(process.env.ASTRA_DB_API_ENDPOINT || "", {
+      namespace: process.env.ASTRA_DB_NAMESPACE,
     });
+    const { messages }: { messages: ChatMessage[] } = await req.json();
+
+    // wrapOpenAI traces chat completions but not embeddings, so the embedding and the Astra
+    // lookup are traced here.
+    const embedQuestion = traceable(
+      (question: string) =>
+        openai.embeddings.create({
+          model: "text-embedding-3-small",
+          input: question,
+          encoding_format: "float",
+        }),
+      {
+        name: "embed-question",
+        run_type: "embedding",
+        client: langsmith,
+        // The 1,536-number vector isn't worth storing in every trace.
+        processOutputs: (res) => ({
+          model: res.model,
+          dimensions: res.data[0]?.embedding.length,
+          usage: res.usage,
+        }),
+      }
+    );
+
+    const retrieveRules = traceable(
+      async ({ queryVector }: { question: string; queryVector: number[] }) => {
+        const collection = await db.collection("shasnai");
+        const cursor = collection.find({}, {
+          sort:{
+            $vector: queryVector,
+          },
+          limit: 10,
+          includeSimilarity: true,
+        });
+        const results = await cursor.toArray();
+        // LangSmith's document format, so the trace shows each chunk and its score.
+        return results.map((result) => ({
+          page_content: result.text as string,
+          type: "Document",
+          metadata: { similarity: result.$similarity },
+        }));
+      },
+      {
+        name: "retrieve-rules",
+        run_type: "retriever",
+        client: langsmith,
+        processInputs: ({ question }) => ({ question }),
+      }
+    );
+
+    // The parent run. It returns the OpenAI stream, so it stays open until the answer has
+    // streamed, and errors before the first token still reach the 500 below.
+    const askShasnExpert = traceable(
+      async ({ messages }: { messages: ChatMessage[] }) => {
+        const latestMessage = messages[messages.length - 1]?.content;
+
+        let docContent = "";
+
+        const embedding = await embedQuestion(latestMessage);
+
+        try {
+          const docs = await retrieveRules({
+            question: latestMessage,
+            queryVector: embedding.data[0].embedding,
+          });
+          docContent = JSON.stringify(docs.map((doc) => doc.page_content));
+        } catch (error) {
+          console.log("Error in Query:: ", error);
+          docContent = "";
+        }
+
+        return openai.chat.completions.create({
+          model: "gpt-4",
+          messages: [systemPrompt(docContent, latestMessage), ...messages],
+          stream: true,
+          // Adds a last chunk with token counts (and no choices), so LangSmith can show tokens and cost.
+          stream_options: { include_usage: true },
+        });
+      },
+      {
+        name: "shasn-chat",
+        run_type: "chain",
+        client: langsmith,
+        // The run's output: the answer text, joined from the streamed chunks.
+        aggregator: (chunks: ChatCompletionChunk[]) =>
+          chunks.map((chunk) => chunk.choices[0]?.delta?.content ?? "").join(""),
+      }
+    );
+
+    const response = await askShasnExpert({ messages });
 
     // Create a TransformStream to handle the streaming response
     const encoder = new TextEncoder();
@@ -100,6 +193,7 @@ export async function POST(req: NextRequest) {
         console.error("Error processing stream:", error);
         await writer.write(encoder.encode("Error processing stream"));
       } finally {
+        await flushTraces();
         await writer.close();
       }
     };
@@ -116,6 +210,7 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: any) {
     console.log("Error in POST:: ", error);
+    await flushTraces();
     return NextResponse.json(
       { message: "Internal Server Error", error: error },
       { status: error?.status || 500 }
